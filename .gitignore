@@ -1,0 +1,30 @@
+# Environment
+.env
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Data dirs (created at runtime)
+data/profiles/
+data/logs/
+data/screenshots/
+data/reports/
+data/exports/
+data/proxy_warmups/
+
+# Proxy credentials file
+proxies.txt
+residential_proxies.txt
+data/proxy_backups/
+*.bak
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
