@@ -1,7 +1,8 @@
 # PersoneDrip — Human-Like Browsing Automation
 
 For another laptop, follow [SETUP_OTHER_LAPTOP.md](SETUP_OTHER_LAPTOP.md).
-Private `.env` and proxy files are transferred separately; they are not in Git.
+The shared `.env` includes runtime settings with API keys blank. Transfer proxy
+credentials privately; supply API keys through process environment variables.
 
 Automates browsing of **driprated.com** in a way that looks exactly like a real
 human visitor: natural mouse paths, random scroll depth, realistic reading time,

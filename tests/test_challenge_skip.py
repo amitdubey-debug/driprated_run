@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import logging
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -24,7 +25,7 @@ class ChallengeSkipTests(unittest.IsolatedAsyncioTestCase):
         module = ast.Module(body=methods, type_ignores=[])
         self.asyncio = SimpleNamespace(sleep=AsyncMock(), TimeoutError=asyncio.TimeoutError,
                                        wait_for=AsyncMock(wraps=asyncio.wait_for))
-        namespace = dict(asyncio=self.asyncio, urlparse=urlparse, Page=object, Optional=Optional,
+        namespace = dict(asyncio=self.asyncio, time=time, urlparse=urlparse, Page=object, Optional=Optional,
                          logger=logging.getLogger(__name__))
         exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), namespace)
         self.skip = namespace["_skip_blocked_challenge"]
@@ -48,6 +49,19 @@ class ChallengeSkipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.task._failures[0]["verification_wait_secs"], 20)
         self.task.browser.show_for_verification.assert_awaited_once_with(self.page)
         self.task.browser.hide_after_verification.assert_not_awaited()
+        self.page.close.assert_awaited_once()
+
+    async def check_hard_block(self, body=""):
+        self.assertTrue(await self.skip(self.task, self.page, body, "test-link", "test-proxy"))
+        self.assertEqual(len(self.task._failures), 1)
+        failure = self.task._failures[0]
+        self.assertEqual(failure["status"], "blocked")
+        self.assertEqual(failure["block_type"], "hard_block")
+        self.assertEqual(failure["verification_wait_secs"], 0)
+        self.assertIn("access blocked", failure["reason"])
+        self.asyncio.wait_for.assert_not_awaited()
+        self.task._wait_for_verification_clear.assert_not_awaited()
+        self.task.browser.show_for_verification.assert_not_awaited()
         self.page.close.assert_awaited_once()
 
     async def test_standalone_challenge(self):
@@ -78,21 +92,60 @@ class ChallengeSkipTests(unittest.IsolatedAsyncioTestCase):
     async def test_press_hold(self):
         await self.check_blocked("Press & hold")
 
-    async def test_temporarily_blocked_text_is_manual_verification(self):
-        await self.check_blocked("Access has been temporarily blocked.")
+    async def test_temporarily_blocked_text_closes_without_wait(self):
+        await self.check_hard_block("Access has been temporarily blocked.")
         self.assertIn("text:access has been temporarily blocked",
                       self.task._failures[0]["challenge_evidence"])
 
     async def test_denial_in_title_and_wrapped_body_text_are_detected(self):
         self.page.title = AsyncMock(return_value="Access Denied")
-        await self.check_blocked("Access has been\n temporarily   blocked.")
+        await self.check_hard_block("Access has been\n temporarily   blocked.")
         rules = self.task._failures[0]["challenge_evidence"]
         self.assertIn("text:access has been temporarily blocked", rules)
         self.assertIn("title:access denied", rules)
 
     async def test_close_failure_still_skips(self):
         self.page.close.side_effect = RuntimeError("already closed")
-        await self.check_blocked("Access is temporarily restricted")
+        await self.check_hard_block("Access is temporarily restricted")
+
+    async def test_denial_in_title_alone_closes_without_wait(self):
+        self.page.title = AsyncMock(return_value="Access to this page has been denied")
+        await self.check_hard_block()
+
+    async def test_embedded_blocked_page_closes_without_wait(self):
+        self.page.frames = [SimpleNamespace(
+            url="https://geo.captcha-delivery.com/captcha/?private=value",
+            inner_text=AsyncMock(return_value="Access has been temporarily blocked."),
+        )]
+        await self.check_hard_block()
+        self.assertIn("frame_text:access has been temporarily blocked",
+                      self.task._failures[0]["challenge_evidence"])
+
+    async def test_embedded_interactive_check_keeps_manual_wait(self):
+        self.page.frames = [SimpleNamespace(
+            url="https://geo.captcha-delivery.com/captcha/",
+            inner_text=AsyncMock(return_value="Access denied. Slide right to secure your access."),
+        )]
+        await self.check_blocked()
+
+    async def test_denial_with_press_hold_keeps_manual_wait(self):
+        await self.check_blocked("Access denied. Press & hold to verify.")
+
+    async def test_denial_with_visible_checkbox_keeps_manual_wait(self):
+        self.page.query_selector_all = AsyncMock(return_value=[
+            SimpleNamespace(is_visible=AsyncMock(return_value=True)),
+        ])
+        await self.check_blocked("Access denied")
+
+    async def test_denial_with_hidden_checkbox_closes_without_wait(self):
+        self.page.query_selector_all = AsyncMock(return_value=[
+            SimpleNamespace(is_visible=AsyncMock(return_value=False)),
+        ])
+        await self.check_hard_block("Access denied")
+
+    async def test_denial_with_cloudflare_check_keeps_manual_wait(self):
+        self.page.title = AsyncMock(return_value="Just a moment...")
+        await self.check_blocked("Access denied. Verify you are human.")
 
     async def test_normal_page(self):
         self.assertFalse(await self.skip(self.task, self.page, "Product details", "link", "proxy"))
@@ -103,6 +156,7 @@ class ChallengeSkipTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cleared_verification_continues_without_closing_or_failure(self):
         self.task._wait_for_verification_clear.side_effect = None
+        self.task._wait_for_verification_clear.return_value = None
         self.assertFalse(await self.skip(self.task, self.page, "Press & hold", "link", "proxy"))
         self.assertEqual(self.task._failures, [])
         self.page.close.assert_not_awaited()
@@ -131,6 +185,23 @@ class ChallengeSkipTests(unittest.IsolatedAsyncioTestCase):
         await self.poll(self.page)
         self.assertEqual(self.asyncio.sleep.await_count, 2)
         self.task._verification_evidence.assert_awaited_once()
+
+    async def test_poll_stops_as_soon_as_verification_becomes_a_hard_block(self):
+        evidence = ["text:access denied", "hard_block"]
+        self.task._verification_evidence = AsyncMock(return_value=(evidence, "Access denied"))
+        self.assertEqual(await self.poll(self.page), (evidence, "Access denied"))
+        self.assertEqual(self.asyncio.sleep.await_count, 1)
+
+    async def test_hard_block_during_manual_wait_closes_early(self):
+        self.task._wait_for_verification_clear.side_effect = None
+        self.task._wait_for_verification_clear.return_value = (["hard_block"], "Access denied")
+        self.assertTrue(await self.skip(self.task, self.page, "Press & hold", "link", "proxy"))
+        failure = self.task._failures[0]
+        self.assertEqual(failure["block_type"], "hard_block")
+        self.assertLess(failure["verification_wait_secs"], 20)
+        self.assertEqual(failure["challenge_title"], "Access denied")
+        self.page.close.assert_awaited_once()
+        self.task.browser.hide_after_verification.assert_not_awaited()
 
     async def test_cancellation_propagates_without_recording_timeout(self):
         self.task._wait_for_verification_clear.side_effect = asyncio.CancelledError()

@@ -1006,14 +1006,27 @@ class AffiliateClickTask(BaseTask):
             evidence.append("challenge_url")
         if any("captcha-delivery.com/captcha" in url for url in frame_urls):
             evidence.append("challenge_frame")
-        block_markers = (
-            "slide right to secure your access", "press & hold", "press and hold",
-            "access is temporarily restricted", "before we continue",
+        challenge_frames = [frame for frame in page.frames
+                            if frame is not getattr(page, "main_frame", None)
+                            and "captcha-delivery.com/captcha" in (getattr(frame, "url", "") or "").lower()]
+        frame_bodies = []
+        for frame in challenge_frames:
+            try:
+                text = await frame.inner_text("body", timeout=500)
+                frame_bodies.append(" ".join((text or "").lower().split()))
+            except Exception:
+                # An unreadable challenge frame cannot establish a hard block.
+                continue
+        denial_markers = (
+            "access is temporarily restricted",
             "access has been temporarily blocked", "access is temporarily blocked",
             "your access has been blocked", "you have been blocked",
             "access to this page has been denied", "access denied", "request blocked",
             "zugriff verweigert", "zugriff wurde blockiert",
         )
+        block_markers = (
+            "slide right to secure your access", "press & hold", "press and hold", "before we continue",
+        ) + denial_markers
         for marker in block_markers:
             if marker in body:
                 evidence.append("text:" + marker)
@@ -1025,13 +1038,42 @@ class AffiliateClickTask(BaseTask):
         for marker in block_markers:
             if marker in normalized_title:
                 evidence.append("title:" + marker)
+            if any(marker in text for text in frame_bodies):
+                evidence.append("frame_text:" + marker)
         merchant_challenge = await self._detect_merchant_human_challenge(page, body)
         if merchant_challenge:
             evidence.append(merchant_challenge)
+        combined = " ".join([body, normalized_title, *frame_bodies])
+        interactive_markers = (
+            "slide right to secure your access", "slide to verify", "drag the slider",
+            "press & hold", "press and hold", "verify you are human",
+            "verify that you are human", "confirm you are human", "complete the captcha",
+            "i am not a robot", "i'm not a robot", "je ne suis pas un robot",
+            "ich bin kein roboter",
+        )
+        interactive = bool(merchant_challenge) or any(marker in combined for marker in interactive_markers)
+        if any(marker in combined for marker in denial_markers) and not interactive:
+            # A denial heading can accompany a real checkbox/slider. Preserve its
+            # manual window when a visible verification control is available.
+            for scope in [page, *challenge_frames]:
+                try:
+                    controls = await scope.query_selector_all(
+                        'input[type="checkbox"], input[type="range"], [role="checkbox"], [role="slider"]'
+                    )
+                    for control in controls:
+                        if await control.is_visible():
+                            interactive = True
+                            break
+                except Exception:
+                    continue
+                if interactive:
+                    break
+            if not interactive:
+                evidence.append("hard_block")
         return evidence, title
 
-    async def _wait_for_verification_clear(self, page: Page) -> None:
-        """Passively poll the same page; the caller supplies the time limit."""
+    async def _wait_for_verification_clear(self, page: Page) -> Optional[tuple]:
+        """Return denial evidence immediately, or None when verification clears."""
         try:
             await page.bring_to_front()
         except Exception:
@@ -1040,48 +1082,69 @@ class AffiliateClickTask(BaseTask):
             await asyncio.sleep(0.5)
             try:
                 body = await page.inner_text("body", timeout=500)
-                evidence, _ = await self._verification_evidence(page, body)
+                evidence, title = await self._verification_evidence(page, body)
             except Exception:
                 # An unreadable/navigating page is not evidence of clearance.
                 continue
+            if "hard_block" in evidence:
+                return evidence, title
             if not evidence:
                 return
 
     async def _skip_blocked_challenge(
         self, page: Page, body_text: str, href: str, proxy_label: str,
     ) -> bool:
-        """Show all verification types for manual attention before the grace countdown."""
+        """Close explicit denials immediately; allow manual checks their grace period."""
         evidence, title = await self._verification_evidence(page, body_text)
         if not evidence:
             return False
-        wait_seconds = max(1, int(getattr(self.settings, "verification_wait_sec", 20)))
+        hard_block = "hard_block" in evidence
+        wait_seconds = 0 if hard_block else max(1, int(getattr(self.settings, "verification_wait_sec", 20)))
         safe_url = urlparse(page.url or "")._replace(query="", fragment="").geturl()
-        logger.warning(
-            "[%s] Verification detected; requesting manual window | proxy=%s | rules=%s | url=%s | title=%s",
-            self._cfg.name, proxy_label, ",".join(evidence), safe_url, title,
-        )
-        window_restored = await self.browser.show_for_verification(page)
-        attention = getattr(getattr(page, "context", None), "_manual_verification_attention", {})
-        logger.warning(
-            "[%s] MANUAL VERIFICATION: up to %ds to complete | window_restored=%s "
-            "desktop_focus_confirmed=%s notification_requested=%s | url=%s",
-            self._cfg.name, wait_seconds, window_restored,
-            attention.get("desktop_focus_confirmed"), attention.get("notification_requested"), safe_url,
-        )
-        try:
-            await asyncio.wait_for(self._wait_for_verification_clear(page), timeout=wait_seconds)
-        except asyncio.TimeoutError:
-            pass
+        window_restored = False
+        attention = {}
+        if not hard_block:
+            logger.warning(
+                "[%s] Verification detected; requesting manual window | proxy=%s | rules=%s | url=%s | title=%s",
+                self._cfg.name, proxy_label, ",".join(evidence), safe_url, title,
+            )
+            window_restored = await self.browser.show_for_verification(page)
+            attention = getattr(getattr(page, "context", None), "_manual_verification_attention", {})
+            logger.warning(
+                "[%s] MANUAL VERIFICATION: up to %ds to complete | window_restored=%s "
+                "desktop_focus_confirmed=%s notification_requested=%s | url=%s",
+                self._cfg.name, wait_seconds, window_restored,
+                attention.get("desktop_focus_confirmed"), attention.get("notification_requested"), safe_url,
+            )
+            started = time.monotonic()
+            try:
+                denial = await asyncio.wait_for(self._wait_for_verification_clear(page), timeout=wait_seconds)
+            except asyncio.TimeoutError:
+                pass
+            else:
+                if denial is None:
+                    await self.browser.hide_after_verification(page)
+                    logger.info("[%s] Verification cleared within %ds; continuing", self._cfg.name, wait_seconds)
+                    return False
+                evidence, title = denial
+                hard_block = True
+                wait_seconds = round(time.monotonic() - started, 3)
+                safe_url = urlparse(page.url or "")._replace(query="", fragment="").geturl()
+        if hard_block:
+            reason = "access blocked; no interactive verification detected"
+            logger.warning(
+                "[%s] Access blocked; closing immediately | proxy=%s | rules=%s | url=%s | title=%s",
+                self._cfg.name, proxy_label, ",".join(evidence), safe_url, title,
+            )
         else:
-            await self.browser.hide_after_verification(page)
-            logger.info("[%s] Verification cleared within %ds; continuing", self._cfg.name, wait_seconds)
-            return False
-        logger.warning("[%s] Verification still present after %ds; closing page", self._cfg.name, wait_seconds)
+            reason = f"verification challenge; not cleared in {wait_seconds}s"
+            logger.warning("[%s] Verification still present after %ds; closing page", self._cfg.name, wait_seconds)
         self._failures.append({
             "page": self._cfg.name, "href": href, "proxy": proxy_label,
-            "reason": f"verification challenge; not cleared in {wait_seconds}s",
+            "reason": reason,
             "captcha": "cloudflare_turnstile" if "cloudflare_turnstile" in evidence else "blocked",
             "status": "blocked", "verification_wait_secs": wait_seconds,
+            "block_type": "hard_block" if hard_block else "verification_timeout",
             "verification_window_restored": window_restored,
             "verification_desktop_attention": attention,
             "challenge_evidence": evidence, "challenge_url": safe_url, "challenge_title": title,

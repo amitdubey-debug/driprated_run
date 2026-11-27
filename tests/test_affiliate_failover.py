@@ -285,6 +285,9 @@ class AffiliateFailoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.task._redirections, [])
         self.assertEqual(len(self.task._failures), 1)
         self.assertEqual(self.task._failures[0]["status"], "blocked")
+        self.assertEqual(self.task._failures[0]["verification_wait_secs"], 0)
+        self.task.browser.show_for_verification.assert_not_awaited()
+        self.task._wait_for_verification_clear.assert_not_awaited()
 
     async def test_block_appearing_during_dwell_is_not_success(self):
         context = self.context()

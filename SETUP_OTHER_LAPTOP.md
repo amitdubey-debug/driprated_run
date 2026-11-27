@@ -11,16 +11,14 @@ an automatic replacement for the selected Chrome channel.
 
 ## Files to transfer separately
 
-Copy these two private files into the cloned repository's root folder:
+The repository includes current `.env` runtime settings with API credentials blank.
+Copy `residential_proxies.txt` privately into the cloned repository's root folder.
+If needed, supply `CAPSOLVER_API_KEY` through the process environment rather than
+committing it to the public repository. Export it before launching Python on macOS
+or Linux, or set `$env:CAPSOLVER_API_KEY` in the same PowerShell session on Windows.
 
-| File | Purpose |
-|---|---|
-| `.env` | Your actual runtime settings and any API credentials |
-| `residential_proxies.txt` | The current authenticated affiliate proxy list |
-
-These files are intentionally ignored by Git. Transfer them through a private
-channel. If `.env` contains absolute paths from the old laptop, change those to
-paths on the new laptop; the provided example uses relative `data/...` paths.
+Do not add proxy credentials or API keys to tracked files. If `.env` contains
+absolute paths from the old laptop, adjust them for the new laptop.
 
 `proxies.txt` is only additionally required when your `.env` selects
 `PROXY_MODE=list` for the general session proxy manager. The affiliate task reads
@@ -48,7 +46,7 @@ In VS Code, run **Python: Select Interpreter** and choose
 activation-policy issues. Alternatively, `setup_windows.bat` creates a `venv`
 folder; select `venv\Scripts\python.exe` when using that setup method.
 
-Copy the two private files into the root before running:
+Copy the private proxy file into the root before running:
 
 ```powershell
 .\.venv\Scripts\python.exe main.py --help
@@ -73,7 +71,7 @@ python3.12 -m venv .venv
 code .
 ```
 
-Select `.venv/bin/python` in VS Code, copy the private files into the root, then:
+Select `.venv/bin/python` in VS Code, copy the private proxy file into the root, then:
 
 ```bash
 .venv/bin/python main.py --help
@@ -87,8 +85,8 @@ restore/tab focus, without the macOS notification helper.
 
 ## Settings and results
 
-Copying your actual `.env` preserves your concurrency, batch intervals and manual
-verification wait. Review concurrency against the new laptop's capacity before
+The shared `.env` includes the current concurrency, batch intervals and manual
+verification wait settings. Review concurrency against the new laptop's capacity before
 starting. Avoid accidentally starting a second live runner on the original laptop
 if you intend to move the run rather than run both.
 
@@ -97,4 +95,4 @@ Use Ctrl+C and allow cleanup/report writing to finish. New reports are created i
 Browser confirmation is separate from affiliate-network acceptance or credit.
 
 For later code updates, stop the runner, run `git pull`, update packages with
-`requirements.lock.txt` when needed, then restart. Private files remain local.
+`requirements.lock.txt` when needed, then restart. Proxy credentials remain local; keep API keys out of tracked files.
